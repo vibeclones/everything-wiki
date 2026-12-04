@@ -1,0 +1,119 @@
+name: Build upstream app
+
+on:
+  schedule:
+    - cron: "42 6 * * *"
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Set to 'yes' to also build older snapshots from the upstream history (thinned to a spread)"
+        required: false
+        default: ""
+      rebuild:
+        description: "Set to 'yes' to build the hosted snapshots again, for example after the stand-in changes"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency: build
+
+env:
+  APP: wiki
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the snapshots to build
+        run: |
+          # A snapshot is the last upstream commit that touched this app, named <date>-<short hash>.
+          q="repos/HeyPuter/everything/commits?path=src/$APP"
+          if [ -n "${{ inputs.rebuild }}" ]; then
+            find . -maxdepth 1 -type d -name 'v[0-9]*' -printf '%f\n' | sed 's/^v//' | sort -rV > todo.txt
+          else
+            if [ -n "${{ inputs.backfill }}" ]; then
+              gh api --paginate "$q&per_page=100" --jq '.[] | {tagName: ((.commit.committer.date[0:10] | gsub("-";".")) + "-" + .sha[0:7]), publishedAt: .commit.committer.date}' | jq -s . > commits.json
+              # Thin to a spread of at most 15, never all of them.
+              BUDGET=15 python3 scripts/pick.py < commits.json > todo.txt
+              # Snapshots the thinning left out are recorded, so the full history is accounted for.
+              jq -r '.[].tagName' commits.json | grep -vxFf todo.txt | while read -r v; do [ -d "v$v" ] || bash scripts/skip.sh add "$v" "Left out to keep a spread of at most 15 snapshots."; done || true
+            else
+              gh api "$q&per_page=1" --jq '.[0] | (.commit.committer.date[0:10] | gsub("-";".")) + "-" + .sha[0:7]' > todo.txt
+            fi
+            grep -v '^$' todo.txt | while read -r ver; do [ -d "v$ver" ] || echo "$ver"; done > todo.new
+            mv todo.new todo.txt
+          fi
+          rm -f commits.json
+          cat todo.txt
+          if [ -s todo.txt ]; then echo "NEED=true" >> "$GITHUB_ENV"; fi
+
+      - uses: actions/setup-node@v4
+        if: env.NEED == 'true'
+        with:
+          node-version: 22
+
+      - name: Build each snapshot
+        if: env.NEED == 'true'
+        run: |
+          git clone --quiet --filter=blob:none https://github.com/HeyPuter/everything.git up
+          while read -r ver; do
+            sha="${ver##*-}"
+            echo "::group::Build $ver"
+            git -C up clean -fdxq
+            git -C up checkout --quiet --force "$sha" || { echo "::warning::could not check out $sha"; echo "::endgroup::"; continue; }
+            if [ ! -d "up/src/$APP" ]; then echo "::warning::$ver has no src/$APP"; echo "::endgroup::"; continue; fi
+            # The app's own build, then localize.sh so the copy needs no account.
+            if (cd "up/src/$APP" && npm ci && npm run build -- --base=./) && [ -f "up/src/$APP/dist/index.html" ] \
+                && bash scripts/localize.sh "up/src/$APP/dist" "$APP"; then
+              rm -rf "v$ver"
+              mkdir "v$ver"
+              cp -a "up/src/$APP/dist/." "v$ver/"
+              cp up/LICENSE "v$ver/LICENSE" 2>/dev/null || true
+              printf '%s\n' \
+                "Built from HeyPuter/everything at commit $sha (src/$APP)." \
+                "https://github.com/HeyPuter/everything/tree/$sha/src/$APP" \
+                "Changes: its pages load puter-local.js, a stand-in that saves in this browser, instead of Puter's SDK, so no account is needed; pictures asked for at the site root point into this copy." \
+                > "v$ver/SOURCE.txt"
+            else
+              echo "::warning::build failed for $ver"
+            fi
+            echo "::endgroup::"
+          done < todo.txt
+          rm -rf up
+
+      - name: Record versions that could not be hosted
+        run: bash scripts/skip.sh sync todo.txt
+
+      - name: Update latest and versions.json
+        run: |
+          versions=$(find . -maxdepth 1 -type d -name 'v[0-9]*' -printf '%f\n' | sed 's/^v//' | sort -rV)
+          [ -n "$versions" ] || { echo "No versions built"; exit 0; }
+          latest=$(echo "$versions" | head -n1)
+          mkdir -p latest
+          printf '<!doctype html><meta charset="utf-8"><title>%s</title><meta http-equiv="refresh" content="0; url=../v%s/"><link rel="canonical" href="../v%s/"><a href="../v%s/">Open %s</a>\n' "$APP" "$latest" "$latest" "$latest" "$APP" > latest/index.html
+          echo "$versions" | jq -R . | jq -s --arg latest "$latest" '{latest: $latest, versions: .}' > versions.json
+          cat versions.json
+
+      - name: Keep the site under its size cap
+        run: bash scripts/prune.sh
+
+      - name: Commit and request a Pages build
+        run: |
+          rm -f todo.txt
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing new"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Add snapshots"
+          git push
+          gh api -X POST "repos/${{ github.repository }}/pages/builds"
