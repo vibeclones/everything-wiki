@@ -1,0 +1,3 @@
+Built from HeyPuter/everything at commit fe4d6b1 (src/wiki).
+https://github.com/HeyPuter/everything/tree/fe4d6b1/src/wiki
+Changes: its pages load puter-local.js, a stand-in that saves in this browser, instead of Puter's SDK, so no account is needed; pictures asked for at the site root point into this copy.
